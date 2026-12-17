@@ -1,12 +1,24 @@
 import ctypes
 import math
 import os
+import shutil
+import subprocess
 import sys
 import tkinter as tk
 from tkinter import font
 
 
 class Calculator:
+    # Prefer dedicated MP3 players. System players need an MP3-capable libsndfile.
+    LINUX_PLAYERS = (
+        ("mpg123", "-q"),
+        ("ffplay", "-nodisp", "-autoexit", "-loglevel", "error"),
+        ("mpv", "--no-config", "--no-video", "--really-quiet"),
+        ("gst-play-1.0", "--no-interactive"),
+        ("pw-play",),
+        ("paplay",),
+    )
+
     # Lyrical Easter Egg sequence with customized durations per line:
     # - Parang panaginip = 7 sec
     # - 'Pag ika'y aking kapiling = 7 sec
@@ -65,6 +77,7 @@ class Calculator:
 
         # Audio playback setup
         self.AUDIO_ALIAS = "panaginip_audio"
+        self._audio_process = None
 
         # Build UI components, CSS-like styles, and position window on screen
         self._build_ui()
@@ -404,7 +417,10 @@ class Calculator:
         if not audio_path or not os.path.exists(audio_path):
             return
 
-        if sys.platform == "win32" or os.name == "nt":
+        if sys.platform.startswith("linux"):
+            self._stop_audio()
+            self._play_linux_audio(audio_path, iter(self.LINUX_PLAYERS))
+        elif sys.platform == "win32" or os.name == "nt":
             try:
                 winmm = ctypes.windll.winmm
                 # Ensure any previous playback is completely stopped and closed
@@ -422,9 +438,58 @@ class Calculator:
             except Exception as e:
                 print(f"[Audio Playback Error] {e}")
 
+    def _play_linux_audio(self, audio_path, players):
+        """Try installed players in order without blocking Tk's lyric timers."""
+        for name, *options in players:
+            executable = shutil.which(name)
+            if not executable:
+                continue
+            try:
+                process = subprocess.Popen(
+                    [executable, *options, audio_path],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                )
+            except OSError as error:
+                print(f"[Audio] {error}", file=sys.stderr)
+                continue
+            self._audio_process = process
+            break
+        else:
+            print(
+                "[Audio] Unable to play MP3. Install mpg123 or check your audio output.",
+                file=sys.stderr,
+            )
+            return
+
+        def check_playback():
+            # A stop or restart must also cancel any pending fallback.
+            if self._audio_process is not process:
+                return
+            status = process.poll()
+            if status is None:
+                self.root.after(250, check_playback)
+            else:
+                self._audio_process = None
+                if status != 0:
+                    self._play_linux_audio(audio_path, players)
+
+        self.root.after(250, check_playback)
+
     def _stop_audio(self):
         """Stops and closes the Easter egg MP3 audio playback."""
-        if sys.platform == "win32" or os.name == "nt":
+        if sys.platform.startswith("linux"):
+            process = self._audio_process
+            self._audio_process = None
+            if process is None or process.poll() is not None:
+                return
+            process.terminate()
+            try:
+                process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        elif sys.platform == "win32" or os.name == "nt":
             try:
                 winmm = ctypes.windll.winmm
                 winmm.mciSendStringW(f"stop {self.AUDIO_ALIAS}", None, 0, 0)
